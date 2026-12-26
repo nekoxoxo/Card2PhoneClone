@@ -7,6 +7,7 @@ struct ContentView: View {
     // Persistent Card2Phone settings
     @AppStorage("cardSize") private var cardSize: Double = 165.0
     @AppStorage("doubleTapToSpawn") private var doubleTapToSpawn: Bool = true
+    @AppStorage("shakeToSpawn") private var shakeToSpawn: Bool = true
     @AppStorage("allowRandomTilt") private var allowRandomTilt: Bool = false
     @AppStorage("edgeClipMargin") private var edgeClipMargin: Double = 36.0
     @AppStorage("shadowStrength") private var shadowStrength: Double = 0.45
@@ -44,17 +45,7 @@ struct ContentView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(count: doubleTapToSpawn ? 2 : 1) {
-                        guard !isCardVisible else { return }
-                        cardPosition = CGPoint(
-                            x: proxy.size.width * 0.5,
-                            y: proxy.size.height * 0.54
-                        )
-                        cardVelocity = .zero
-                        cardRotation = allowRandomTilt ? Double.random(in: -6...6) : 0.0
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
-                            isCardVisible = true
-                        }
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        spawnCard(in: proxy.size)
                     }
 
                 // 3. Folded card with gravity + drag-to-offscreen clipping
@@ -120,6 +111,10 @@ struct ContentView: View {
             .onReceive(physicsTimer) { _ in
                 stepCardPhysics(in: proxy.size)
             }
+            .onChange(of: motion.shakeEventID) { _ in
+                guard shakeToSpawn else { return }
+                spawnCard(in: proxy.size)
+            }
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -127,25 +122,22 @@ struct ContentView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             customBackgroundImage = BackgroundStore.load()
-            if gravityEnabled {
-                motion.start()
-            }
+            syncMotionSensors()
         }
         .onDisappear {
             motion.stop()
         }
-        .onChange(of: gravityEnabled) { enabled in
-            if enabled {
-                motion.start()
-            } else {
-                motion.stop()
-                cardVelocity = .zero
-            }
+        .onChange(of: gravityEnabled) { _ in
+            syncMotionSensors()
+        }
+        .onChange(of: shakeToSpawn) { _ in
+            syncMotionSensors()
         }
         .sheet(isPresented: $showControls) {
             CardControlsSheet(
                 cardSize: $cardSize,
                 doubleTapToSpawn: $doubleTapToSpawn,
+                shakeToSpawn: $shakeToSpawn,
                 allowRandomTilt: $allowRandomTilt,
                 edgeClipMargin: $edgeClipMargin,
                 shadowStrength: $shadowStrength,
@@ -173,6 +165,24 @@ struct ContentView: View {
             )
             .preferredColorScheme(.dark)
         }
+    }
+
+    private func syncMotionSensors() {
+        motion.configure(gravity: gravityEnabled, shake: shakeToSpawn)
+        if !gravityEnabled {
+            cardVelocity = .zero
+        }
+    }
+
+    private func spawnCard(in size: CGSize) {
+        guard !isCardVisible else { return }
+        cardPosition = CGPoint(x: size.width * 0.5, y: size.height * 0.54)
+        cardVelocity = .zero
+        cardRotation = allowRandomTilt ? Double.random(in: -6...6) : 0.0
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
+            isCardVisible = true
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
     private func stepCardPhysics(in size: CGSize) {
@@ -271,14 +281,37 @@ struct ContentView: View {
     }
 }
 
-// MARK: - CoreMotion Gravity Manager
+// MARK: - CoreMotion Gravity & Shake Manager
 private final class GravityMotionManager: ObservableObject {
     @Published var gravityX: Double = 0
     @Published var gravityY: Double = -1
+    @Published var shakeEventID: Int = 0
 
     private let manager = CMMotionManager()
+    private var lastShakeTime: TimeInterval = 0
+    private let shakeThreshold: Double = 2.35
+    private let shakeCooldown: TimeInterval = 1.0
 
-    func start() {
+    func configure(gravity: Bool, shake: Bool) {
+        if gravity {
+            startGravity()
+        } else {
+            stopGravity()
+        }
+
+        if shake {
+            startShake()
+        } else {
+            stopShake()
+        }
+    }
+
+    func stop() {
+        stopGravity()
+        stopShake()
+    }
+
+    private func startGravity() {
         guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
         manager.deviceMotionUpdateInterval = 1.0 / 60.0
         manager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
@@ -288,8 +321,28 @@ private final class GravityMotionManager: ObservableObject {
         }
     }
 
-    func stop() {
+    private func stopGravity() {
         manager.stopDeviceMotionUpdates()
+        gravityX = 0
+        gravityY = -1
+    }
+
+    private func startShake() {
+        guard manager.isAccelerometerAvailable, !manager.isAccelerometerActive else { return }
+        manager.accelerometerUpdateInterval = 1.0 / 50.0
+        manager.startAccelerometerUpdates(to: .main) { [weak self] data, _ in
+            guard let self, let a = data?.acceleration else { return }
+            let magnitude = sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+            let now = ProcessInfo.processInfo.systemUptime
+            if magnitude > self.shakeThreshold, now - self.lastShakeTime > self.shakeCooldown {
+                self.lastShakeTime = now
+                self.shakeEventID += 1
+            }
+        }
+    }
+
+    private func stopShake() {
+        manager.stopAccelerometerUpdates()
     }
 }
 
@@ -320,6 +373,7 @@ private enum BackgroundStore {
 private struct CardControlsSheet: View {
     @Binding var cardSize: Double
     @Binding var doubleTapToSpawn: Bool
+    @Binding var shakeToSpawn: Bool
     @Binding var allowRandomTilt: Bool
     @Binding var edgeClipMargin: Double
     @Binding var shadowStrength: Double
@@ -345,6 +399,7 @@ private struct CardControlsSheet: View {
                         Slider(value: $cardSize, in: 90...260, step: 5)
                     }
                     Toggle("Double-Tap to Spawn (Off = Single-Tap)", isOn: $doubleTapToSpawn)
+                    Toggle("Shake to Spawn", isOn: $shakeToSpawn)
                     Toggle("Gravity Tilt Physics", isOn: $gravityEnabled)
                     if gravityEnabled {
                         VStack(alignment: .leading) {
@@ -403,13 +458,4 @@ private struct CardControlsSheet: View {
                     }
                     VStack(alignment: .leading) {
                         Text("Brightness: \(String(format: "%.2f", wallpaperBrightness))")
-                        Slider(value: $wallpaperBrightness, in: -0.4...0.4, step: 0.02)
-                    }
-                    Button("Reset Wallpaper Position", action: onResetWallpaper)
-                }
-            }
-            .navigationTitle("Card2Phone Controls")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-    }
-}
+                        Slider
