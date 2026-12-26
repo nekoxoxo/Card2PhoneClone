@@ -458,4 +458,13 @@ private struct CardControlsSheet: View {
                     }
                     VStack(alignment: .leading) {
                         Text("Brightness: \(String(format: "%.2f", wallpaperBrightness))")
-                        Slider
+                        Slider(value: $wallpaperBrightness, in: -0.4...0.4, step: 0.02)
+                    }
+                    Button("Reset Wallpaper Position", action: onResetWallpaper)
+                }
+            }
+            .navigationTitle("Card2Phone Controls")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
