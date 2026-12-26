@@ -1,5 +1,6 @@
 import SwiftUI
 import PhotosUI
+import CoreMotion
 import UIKit
 
 struct ContentView: View {
@@ -9,6 +10,8 @@ struct ContentView: View {
     @AppStorage("allowRandomTilt") private var allowRandomTilt: Bool = false
     @AppStorage("edgeClipMargin") private var edgeClipMargin: Double = 36.0
     @AppStorage("shadowStrength") private var shadowStrength: Double = 0.45
+    @AppStorage("gravityEnabled") private var gravityEnabled: Bool = true
+    @AppStorage("gravityStrength") private var gravityStrength: Double = 650.0
 
     // Background tuning (saved between launches)
     @AppStorage("wallpaperScale") private var wallpaperScale: Double = 1.0
@@ -18,11 +21,16 @@ struct ContentView: View {
     @AppStorage("useCustomBackground") private var useCustomBackground: Bool = false
 
     // Live state
+    @StateObject private var motion = GravityMotionManager()
     @State private var isCardVisible = false
     @State private var cardPosition: CGPoint = .zero
+    @State private var cardVelocity: CGVector = .zero
     @State private var cardRotation: Double = 0.0
+    @State private var isDraggingCard = false
     @State private var showControls = false
     @State private var customBackgroundImage: UIImage? = nil
+
+    private let physicsTimer = Timer.publish(every: 1.0 / 60.0, on: .main, in: .common).autoconnect()
 
     var body: some View {
         GeometryReader { proxy in
@@ -41,6 +49,7 @@ struct ContentView: View {
                             x: proxy.size.width * 0.5,
                             y: proxy.size.height * 0.54
                         )
+                        cardVelocity = .zero
                         cardRotation = allowRandomTilt ? Double.random(in: -6...6) : 0.0
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.72)) {
                             isCardVisible = true
@@ -48,7 +57,7 @@ struct ContentView: View {
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     }
 
-                // 3. Folded card with drag-to-offscreen clipping
+                // 3. Folded card with gravity + drag-to-offscreen clipping
                 if isCardVisible {
                     foldedCardAsset
                         .frame(width: cardSize, height: cardSize * 1.28)
@@ -64,9 +73,16 @@ struct ContentView: View {
                         .gesture(
                             DragGesture()
                                 .onChanged { value in
+                                    isDraggingCard = true
+                                    cardVelocity = .zero
                                     cardPosition = value.location
                                 }
                                 .onEnded { value in
+                                    isDraggingCard = false
+                                    cardVelocity = CGVector(
+                                        dx: value.predictedEndLocation.x - value.location.x,
+                                        dy: value.predictedEndLocation.y - value.location.y
+                                    )
                                     let loc = value.location
                                     let pulledOffEdge =
                                         loc.x < edgeClipMargin ||
@@ -78,6 +94,7 @@ struct ContentView: View {
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         withAnimation(.easeOut(duration: 0.18)) {
                                             isCardVisible = false
+                                            cardVelocity = .zero
                                         }
                                     }
                                 }
@@ -100,6 +117,9 @@ struct ContentView: View {
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
+            .onReceive(physicsTimer) { _ in
+                stepCardPhysics(in: proxy.size)
+            }
         }
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -107,6 +127,20 @@ struct ContentView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             customBackgroundImage = BackgroundStore.load()
+            if gravityEnabled {
+                motion.start()
+            }
+        }
+        .onDisappear {
+            motion.stop()
+        }
+        .onChange(of: gravityEnabled) { enabled in
+            if enabled {
+                motion.start()
+            } else {
+                motion.stop()
+                cardVelocity = .zero
+            }
         }
         .sheet(isPresented: $showControls) {
             CardControlsSheet(
@@ -115,6 +149,8 @@ struct ContentView: View {
                 allowRandomTilt: $allowRandomTilt,
                 edgeClipMargin: $edgeClipMargin,
                 shadowStrength: $shadowStrength,
+                gravityEnabled: $gravityEnabled,
+                gravityStrength: $gravityStrength,
                 wallpaperScale: $wallpaperScale,
                 wallpaperOffsetX: $wallpaperOffsetX,
                 wallpaperOffsetY: $wallpaperOffsetY,
@@ -124,6 +160,7 @@ struct ContentView: View {
                 onResetCard: {
                     isCardVisible = false
                     cardPosition = .zero
+                    cardVelocity = .zero
                     cardRotation = 0.0
                     showControls = false
                 },
@@ -135,6 +172,45 @@ struct ContentView: View {
                 }
             )
             .preferredColorScheme(.dark)
+        }
+    }
+
+    private func stepCardPhysics(in size: CGSize) {
+        guard isCardVisible, gravityEnabled, !isDraggingCard else { return }
+
+        let dt = 1.0 / 60.0
+        // CoreMotion gravity: x is right when tilted right, y is -1 when held upright
+        let ax = motion.gravityX * gravityStrength
+        let ay = -motion.gravityY * gravityStrength
+
+        cardVelocity.dx = (cardVelocity.dx + ax * dt) * 0.96
+        cardVelocity.dy = (cardVelocity.dy + ay * dt) * 0.96
+
+        cardPosition.x += cardVelocity.dx * dt
+        cardPosition.y += cardVelocity.dy * dt
+
+        if !allowRandomTilt {
+            let tiltTarget = max(-18, min(18, Double(cardVelocity.dx) * 0.04))
+            cardRotation += (tiltTarget - cardRotation) * 0.15
+        }
+
+        let halfW = cardSize * 0.5
+        let halfH = cardSize * 0.64
+
+        if cardPosition.x < halfW {
+            cardPosition.x = halfW
+            cardVelocity.dx *= -0.35
+        } else if cardPosition.x > size.width - halfW {
+            cardPosition.x = size.width - halfW
+            cardVelocity.dx *= -0.35
+        }
+
+        if cardPosition.y < halfH {
+            cardPosition.y = halfH
+            cardVelocity.dy *= -0.35
+        } else if cardPosition.y > size.height - halfH {
+            cardPosition.y = size.height - halfH
+            cardVelocity.dy *= -0.35
         }
     }
 
@@ -195,6 +271,28 @@ struct ContentView: View {
     }
 }
 
+// MARK: - CoreMotion Gravity Manager
+private final class GravityMotionManager: ObservableObject {
+    @Published var gravityX: Double = 0
+    @Published var gravityY: Double = -1
+
+    private let manager = CMMotionManager()
+
+    func start() {
+        guard manager.isDeviceMotionAvailable, !manager.isDeviceMotionActive else { return }
+        manager.deviceMotionUpdateInterval = 1.0 / 60.0
+        manager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
+            guard let g = motion?.gravity else { return }
+            self?.gravityX = g.x
+            self?.gravityY = g.y
+        }
+    }
+
+    func stop() {
+        manager.stopDeviceMotionUpdates()
+    }
+}
+
 // MARK: - Persistent Photo Storage
 private enum BackgroundStore {
     private static var fileURL: URL {
@@ -225,6 +323,8 @@ private struct CardControlsSheet: View {
     @Binding var allowRandomTilt: Bool
     @Binding var edgeClipMargin: Double
     @Binding var shadowStrength: Double
+    @Binding var gravityEnabled: Bool
+    @Binding var gravityStrength: Double
     @Binding var wallpaperScale: Double
     @Binding var wallpaperOffsetX: Double
     @Binding var wallpaperOffsetY: Double
@@ -245,6 +345,13 @@ private struct CardControlsSheet: View {
                         Slider(value: $cardSize, in: 90...260, step: 5)
                     }
                     Toggle("Double-Tap to Spawn (Off = Single-Tap)", isOn: $doubleTapToSpawn)
+                    Toggle("Gravity Tilt Physics", isOn: $gravityEnabled)
+                    if gravityEnabled {
+                        VStack(alignment: .leading) {
+                            Text("Gravity Pull: \(Int(gravityStrength))")
+                            Slider(value: $gravityStrength, in: 150...1400, step: 50)
+                        }
+                    }
                     Toggle("Allow Slight Random Tilt", isOn: $allowRandomTilt)
                     VStack(alignment: .leading) {
                         Text("Edge Clip Distance: \(Int(edgeClipMargin)) pt")
