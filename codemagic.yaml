@@ -1,0 +1,34 @@
+workflows:
+  build-unsigned-ipa:
+    name: Build Card2PhoneClone Unsigned IPA
+    max_build_duration: 20
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          brew install xcodegen
+      - name: Generate Xcode Project
+        script: |
+          xcodegen generate
+      - name: Build Unsigned App
+        script: |
+          xcodebuild \
+            -project Card2PhoneClone.xcodeproj \
+            -scheme Card2PhoneClone \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            clean build
+      - name: Package IPA for Sideloadly
+        script: |
+          mkdir -p build/Payload
+          cp -r build/DerivedData/Build/Products/Release-iphoneos/Card2PhoneClone.app build/Payload/
+          cd build
+          zip -r Card2PhoneClone.ipa Payload
+    artifacts:
+      - build/Card2PhoneClone.ipa
